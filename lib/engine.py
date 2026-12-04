@@ -3,13 +3,18 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
+import socket
 import subprocess
 import time
 
 BASE = Path(__file__).resolve().parent
 RUN = Path("/run/warp-dual-test")
 STATE = RUN / "state.json"
+BOOTSTRAP_DNS = "127.0.2.2"
+
+
 def active_lanes():
     state = json.loads(STATE.read_text())
     return [spec for spec in state['specs'] if spec[0] in state['lanes']]
@@ -21,6 +26,25 @@ def run(*args, check=True, timeout=40, capture=True):
     if check and result.returncode:
         raise RuntimeError(f"{' '.join(map(str, args))}: {result.stderr or result.stdout}")
     return result.stdout.strip() if capture else result.returncode
+
+
+def bootstrap_dns_ready():
+    """Check the WARP DNS listener used by the namespace relays."""
+    query_id = secrets.token_bytes(2)
+    # Standard recursive A query for the same host used by the startup check.
+    query = query_id + bytes.fromhex("0100 0001 0000 0000 0000")
+    query += b"\x03www\x0acloudflare\x03com\x00\x00\x01\x00\x01"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.connect((BOOTSTRAP_DNS, 53))
+            client.send(query)
+            response = client.recv(4096)
+    except OSError:
+        return False
+    return (len(response) >= 12 and response[:2] == query_id
+            and response[2] & 0x82 == 0x80 and response[3] & 0x0f == 0
+            and int.from_bytes(response[6:8], "big") > 0)
 
 
 def save(state):
@@ -137,7 +161,6 @@ def start(protocol, specs):
             dst = route.get("dst", "default")
             if dst != "default" and target.overlaps(ipaddress.ip_network(dst, strict=False)):
                 raise RuntimeError(f"Reserved aggregation subnet overlaps {dst}")
-    import socket
     for port in [1080] + list(range(40001, 40001 + len(selected))):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -213,14 +236,16 @@ def start(protocol, specs):
             # Bootstrap through the host's existing encrypted Cloudflare DNS resolver.
             # These listeners bind only the experiment's private veth addresses.
             unit(f"warp-dual-{lane}-dns-udp", ["/usr/bin/socat",
-                 f"UDP4-RECVFROM:53,bind={prefix}.1,reuseaddr,fork", "UDP4:127.0.2.2:53"],
+                 f"UDP4-RECVFROM:53,bind={prefix}.1,reuseaddr,fork", f"UDP4:{BOOTSTRAP_DNS}:53"],
                  ["Restart=on-failure"])
             unit(f"warp-dual-{lane}-dns-tcp", ["/usr/bin/socat",
-                 f"TCP4-LISTEN:53,bind={prefix}.1,reuseaddr,fork", "TCP4:127.0.2.2:53"],
+                 f"TCP4-LISTEN:53,bind={prefix}.1,reuseaddr,fork", f"TCP4:{BOOTSTRAP_DNS}:53"],
                  ["Restart=on-failure"])
             print(f"{lane}: underlay pinned to {wifi} ({address})", flush=True)
             print(run("ip", "netns", "exec", ns, "curl", "-4", "--max-time", "15", "-fsS",
-                      "https://www.cloudflare.com/cdn-cgi/trace"), flush=True)
+                      "--retry", "5", "--retry-delay", "1", "--retry-max-time", "20",
+                      "--retry-all-errors", "https://www.cloudflare.com/cdn-cgi/trace",
+                      timeout=40), flush=True)
             lane_dir = BASE / lane
             for part in ("state", "run", "log"):
                 (lane_dir / part).mkdir(parents=True, mode=0o755, exist_ok=True)
