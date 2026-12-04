@@ -4,7 +4,34 @@ Combine multiple Wi-Fi identities and optional USB phone tethering through paral
 
 The tool creates a second station on the internal Wi-Fi radio, connects the chosen networks with NetworkManager, starts an isolated WARP instance per path, and distributes device IPv4 connections before encryption. USB interface names are discovered each run. Two launchers control the complete setup, including virtual-adapter creation after reboot.
 
-Requirements: Linux with systemd, NetworkManager, firewalld, iproute2, `iw`, `arping` (iputils), `nft`, `socat`, Bash and Python 3.10+, plus the official Cloudflare WARP client. The internal Wi-Fi driver must support two simultaneous managed stations. Tested with Fedora Silverblue, an internal MediaTek adapter, a TP-Link USB Wi-Fi adapter and Android USB tethering. This is hardware-aware tooling for that Linux stack, not a driver installer.
+## Requirements
+
+- A Linux host with systemd as the system service manager, NetworkManager managing the physical adapters, firewalld running, and sudo access. The kernel needs network namespaces, veth pairs, policy routing and nftables. Tested on Fedora Silverblue.
+- An internal Wi-Fi radio and driver that support two simultaneous managed stations. Check the valid interface combinations in `iw list`. A USB Wi-Fi adapter and a phone with USB tethering are optional. Each selected path needs working Internet access, an IPv4 address and a default gateway.
+- Bash, Python 3.10 or newer, and the tools below. Install these on the host so the privileged systemd services can use them.
+
+| Package or component | Required commands |
+| --- | --- |
+| systemd and NetworkManager | `systemctl`, `systemd-run`, `nmcli` |
+| firewalld, nftables and iproute2 | `firewall-cmd`, `nft`, `ip` |
+| iw and iputils | `iw`, `arping` |
+| util-linux and procps | `flock`, `nsenter`, `sysctl` |
+| curl and socat | `curl`, `socat` |
+| Cloudflare WARP | `warp-cli`, `warp-svc` |
+
+Install Cloudflare's official `cloudflare-warp` package for your distribution. The aggregator uses the desktop client's DoH and MASQUE modes and needs a registered host client. Git is needed if you clone the repository. [Cloudflare WARP Linux installation and setup](https://developers.cloudflare.com/warp-client/get-started/linux/)
+
+For a fresh WARP installation, register once and verify the host client before running the aggregator. Skip registration if your client is already registered.
+
+```sh
+sudo systemctl start warp-svc
+warp-cli registration new
+warp-cli connect
+warp-cli status
+curl -fsS https://www.cloudflare.com/cdn-cgi/trace | grep '^warp=on$'
+```
+
+## Install and run
 
 Install from the checkout:
 
@@ -48,11 +75,20 @@ The Wi-Fi paths use the same selected network by default. A different saved netw
 warp-on --mode 3 --wifi 'Internal Wi-Fi profile' --usb-wifi 'USB Wi-Fi profile'
 ```
 
-USB Wi-Fi and USB Ethernet/tethering devices are detected from their type and USB parent, rather than a fixed interface name. When a device returns under a different name, rerun `warp-on --mode auto`. Advanced overrides are `--primary INTERFACE` and `--phone-interface INTERFACE`. This version selects one USB Wi-Fi adapter and one USB Ethernet device; it does not aggregate an arbitrary number of adapters.
+USB Wi-Fi and USB Ethernet/tethering devices are detected by their type and USB parent. This version selects up to one of each. Advanced overrides are `--primary INTERFACE` and `--phone-interface INTERFACE`.
 
 Each path uses WARP traffic-and-DNS mode with MASQUE over HTTPS/TCP. The ordinary desktop WARP instance supplies bootstrap encrypted DNS and may display DNS-only mode while the separate instances carry device traffic. The On command verifies forwarded traffic through each path and prints `VERIFIED … warp=on`.
 
-The setup runs until Off or reboot. There is no timed rollback or automatic hot-plug rebuild. If a path disappears, flows assigned to it can stall; rerun On to rebuild for the connected hardware. There is no automatic tunnel-health failover. Off removes a virtual station created by the tool, deletes its per-run profiles, and restores preceding physical connections, the host WARP state and changed kernel settings. Pre-existing virtual stations are preserved. A failed startup cleans up partial work.
+## Health checks and recovery
+
+After you select the network, `warp-on` schedules a check every minute. It checks the aggregate routes, host WARP DNS, and HTTPS traffic through each configured tunnel. A network probe gets a second attempt before the tool rebuilds using the saved Wi-Fi profile and available adapters. A phone or USB Wi-Fi adapter that disappears is skipped during recovery. Run `warp-on` again to add a returned adapter to a healthy setup.
+
+Recovery can interrupt active connections while the previous setup is torn down and rebuilt. If a rebuild fails, cleanup restores the preceding networking and the timer retries on a later minute. Recovery runs in the background and needs saved credentials. `warp-off` cancels the timer, removes the virtual station and per-run profiles created by the tool, and restores the preceding connections, WARP state and kernel settings. The timer also ends at reboot.
+
+```sh
+systemctl list-timers warp-dual-health.timer
+sudo journalctl -u warp-dual-health.service -n 50
+```
 
 Public IPv6 is unavailable in this version. Local networks retain their original routes. A namespace forwarding filter prevents affected traffic from falling back through plain Wi-Fi when a WARP tunnel disconnects.
 

@@ -23,7 +23,7 @@ The manager discovers the internal Wi-Fi, USB Wi-Fi and USB Ethernet devices wit
 
 Each adapter must obtain an IPv4 address and default gateway before WARP setup proceeds. The manager starts the host WARP service as encrypted bootstrap DNS, preserving its previous mode and connection state for Off. Wi-Fi association stays under the host NetworkManager; physical Wi-Fi radios are not moved into namespaces.
 
-The virtual station's per-run profile is pinned to the primary station's current access-point BSSID, with Wi-Fi power saving disabled for that profile. This reduces independent roaming between bands/access points on their shared radio. The BSSID is discovered on each On; no access-point address is hardcoded. The original saved profile is unchanged. If the primary station later roams, rerun Off/On to select its new access point. A dropped physical connection can remove its underlay routes; this version does not automatically rebuild them or remove failed paths from ECMP.
+The virtual station's per-run profile is pinned to the primary station's current access-point BSSID, with Wi-Fi power saving disabled for that profile. This reduces independent roaming between bands/access points on their shared radio. Every setup or recovery rediscovers the BSSID and rebuilds the cloned profile.
 
 | Path | Namespace | Host veth | Private subnet | Underlay table | Underlay rule |
 | --- | --- | --- | --- | --- | --- |
@@ -42,16 +42,18 @@ Each WARP daemon runs in its own transient systemd unit with private network and
 
 The bootstrap creates the isolated instances and proxy-stage endpoints. The traffic stage changes them to `warp+doh`, waits for their `CloudflareWARP` interfaces, enables namespace forwarding and source NAT toward the tunnel, and verifies traffic. Normal device traffic then uses full IP tunnels, not an application proxy setting.
 
-Inside each namespace, forwarding is allowed only from `eth0` to `CloudflareWARP` and for established return traffic. If the tunnel disappears, device traffic is dropped rather than forwarded unencrypted back to the host. This is fail-closed behavior for an affected path, not automatic failover to healthy paths.
+Inside each namespace, forwarding is allowed from `eth0` to `CloudflareWARP` and for established return traffic. A failed tunnel drops affected traffic until recovery tears down the configuration.
 
 After all selected tunnels are ready, rule `1150` selects table `40103`, with equal-weight next hops at each namespace's `.2` address. The host's `fib_multipath_hash_policy` is set to `1` to include transport ports in flow selection and is restored by Off when changed. Rules `1111`–`1114` preserve host access to the private veth subnets. Local-network, Tailscale-range and encrypted bootstrap-DNS exceptions continue through the original policy. The original main routing table is not replaced with a second physical ECMP configuration.
 
 NetworkManager binds its Internet probes to physical adapters. The aggregate policy would otherwise make those probes fail and show a GNOME question mark, even while the WARP path works. `connectivity.py` resolves Fedora's configured public status host and adds narrow rules for adapter-bound requests to its IPv4 addresses. It performs a real connectivity recheck; it does not disable or falsify the checks. Off removes those owned probe rules, including when a USB interface has disappeared.
 
-The setup checks for conflicting interfaces, subnets, tables, rule priorities and proxy-stage ports. It uses a process lock so On and Off cannot run concurrently. Before modifying networking it records state under the root-owned runtime directory. Startup failures clean up partial work. A stale manager manifest after reboot is cleaned up on the next invocation.
+The setup checks for conflicting interfaces, subnets, tables, rule priorities and proxy-stage ports. The manager records rollback state under the root-owned runtime directory and serializes On, Off and recovery with `manager.lock`. A stale manager manifest after reboot is cleaned up on the next invocation.
+
+`warp-dual-health.timer` starts a transient oneshot service every minute. Its recovery configuration lives in `/run/warp-dual-test/recovery.json` for the current boot. The service verifies the aggregate routes, bootstrap DNS and actual WARP HTTPS traffic on each configured path. A failed check uses the normal cleanup and setup code with the saved profiles and currently available hardware. The recovery configuration survives a failed retry so the next tick can try again. Explicit Off clears the recovery configuration and stops the timer before cleanup.
 
 Namespace mounts disappear on reboot, while their `/etc/netns/wdx-*` configuration directories can remain. Startup reuses those directories and refreshes its DNS files after verifying that no live namespace conflicts. A leftover configuration directory alone does not block startup.
 
 Off removes device-wide policy before stopping the tunnels, removes namespace and firewall additions, restores changed kernel settings, removes tool-created virtual adapters and cloned profiles, restores preceding physical connections and restores the host WARP state. Registrations and diagnostic snapshots remain in the private runtime directory for reuse. This private state must not be committed to a source repository.
 
-Hardware lifecycle checks were performed locally for internal-pair, three-Wi-Fi and four-path USB-tethering operation. Those checks included starting with no virtual station, creating it automatically, successful `warp=on` checks per path, full NetworkManager IPv4 connectivity, and Off removing the namespaces, aggregate policy and created virtual station while restoring the original flow-hash setting. There is no timer that turns off a running setup.
+Hardware lifecycle checks were performed locally for internal-pair, three-Wi-Fi and four-path USB-tethering operation. Those checks included virtual-station creation, successful `warp=on` checks per path and cleanup that restores the original flow-hash setting.

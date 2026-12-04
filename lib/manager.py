@@ -10,19 +10,22 @@ import secrets
 import subprocess
 import sys
 import time
-from engine import BASE, STATE, run, start, status, stop
+from engine import BASE, STATE, bootstrap_dns_ready, run, start, status, stop
 from traffic import traffic
 
 MANIFEST = BASE / 'manager-state.json'
+RECOVERY = STATE.with_name('recovery.json')
+HEALTH_UNIT = 'warp-dual-health'
 VIRTUAL = 'wlan-test'
 PREFIX = 'WARP-Aggregate-'
+UNAVAILABLE = ('unavailable', 'unmanaged')
 
 
-def persist(state):
-    temp = MANIFEST.with_suffix('.tmp')
+def persist(state, path=MANIFEST):
+    temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(state, indent=2))
     temp.chmod(0o600)
-    temp.replace(MANIFEST)
+    temp.replace(path)
 
 
 def nm(*args, check=True, interactive=False, timeout=50):
@@ -59,12 +62,14 @@ def wifi_profiles():
     return profiles
 
 
-def choose_profile(interface, requested):
+def choose_profile(interface, requested, recovering=False):
     profiles = wifi_profiles()
     if requested:
         match = next((uuid for uuid, name in profiles if requested in (uuid, name)), None)
         if match:
             return match
+        if recovering:
+            raise RuntimeError('The saved Wi-Fi profile for recovery no longer exists')
         # A new SSID: nmcli handles password entry securely in the terminal.
         nm('device', 'wifi', 'connect', requested, 'ifname', interface, interactive=True, timeout=75)
         return current_uuid(interface)
@@ -89,7 +94,7 @@ def snapshot_interface(state, interface):
         persist(state)
 
 
-def connect_wifi_clone(state, source_uuid, interface, role, metric, shared_bssid=None):
+def connect_wifi_clone(state, source_uuid, interface, role, metric, shared_bssid=None, interactive=True):
     snapshot_interface(state, interface)
     name = PREFIX + role + '-' + state['id']
     state['created_profiles'].append(name)
@@ -108,7 +113,7 @@ def connect_wifi_clone(state, source_uuid, interface, role, metric, shared_bssid
         # of allowing independent roaming on their shared physical radio.
         nm('connection', 'modify', name, '802-11-wireless.bssid', shared_bssid,
            '802-11-wireless.powersave', '2')
-    nm('--wait', '40', 'connection', 'up', name, 'ifname', interface, interactive=True, timeout=60)
+    nm('--wait', '40', 'connection', 'up', name, 'ifname', interface, interactive=interactive, timeout=60)
 
 
 def ensure_ipv4(interface):
@@ -128,9 +133,11 @@ def off():
     if not state:
         print('WARP paths stopped. No complete-setup manifest to restore.')
         return
+    unavailable_tethers = {device['name'] for device in devices()
+                           if device['kind'] == 'ethernet' and device['usb'] and device['state'] in UNAVAILABLE}
     errors = []
     for interface, before in reversed(list(state['interfaces'].items())):
-        if not (Path('/sys/class/net') / interface).exists():
+        if interface in unavailable_tethers or not (Path('/sys/class/net') / interface).exists():
             continue
         try:
             if interface == VIRTUAL and state.get('created_virtual'):
@@ -165,11 +172,78 @@ def off():
     print('Aggregation off. Script-created virtual adapter and profiles removed; prior physical connections and host WARP state restored.')
 
 
-def on(options):
+def stop_health_timer():
+    RECOVERY.unlink(missing_ok=True)
+    run('systemctl', 'stop', f'{HEALTH_UNIT}.timer', check=False)
+
+
+def start_health_timer(options, mode, profile, usb_profile):
+    RECOVERY.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    persist({'mode': mode, 'wifi': profile, 'usb_wifi': usb_profile,
+             'primary': options.primary, 'phone_interface': options.phone_interface}, RECOVERY)
+    try:
+        run('systemd-run', '--quiet', '--collect', f'--unit={HEALTH_UNIT}',
+            '--on-calendar=*:0/1', '--timer-property=AccuracySec=1s', '--property=Type=oneshot',
+            '--property=TimeoutStartSec=infinity', '/usr/bin/python3', BASE / 'manager.py', 'health')
+    except Exception:
+        RECOVERY.unlink(missing_ok=True)
+        raise
+
+
+def verify_path(lane, interface, timeout=15, retry=False):
+    retry_args = ('--retry', '1', '--retry-delay', '1', '--retry-all-errors') if retry else ()
+    trace = run('curl', '-4', '--noproxy', '*', '--interface', f'wdxh-{lane}',
+                '--max-time', str(timeout), *retry_args, '-fsS',
+                'https://www.cloudflare.com/cdn-cgi/trace')
+    if 'warp=on' not in trace.splitlines():
+        raise RuntimeError(f'Path {lane} via {interface} did not pass WARP verification')
+
+
+def check_health():
+    if not MANIFEST.exists() or not STATE.exists():
+        raise RuntimeError('Aggregation is down')
+    state = json.loads(MANIFEST.read_text())
+    engine_state = json.loads(STATE.read_text())
+    if not state.get('ready_at') or not engine_state.get('traffic'):
+        raise RuntimeError('Aggregation setup is incomplete')
+
+    specs = state['specs']
+    routes = json.loads(run('ip', '-j', '-4', 'route', 'show', 'table', '40103', 'default'))
+    expected = {(f'wdxh-{lane}', f'{prefix}.2') for lane, _, prefix, *_ in specs}
+    active = {(hop.get('dev'), hop.get('gateway')) for route in routes for hop in route.get('nexthops', [])}
+    rules = json.loads(run('ip', '-j', '-4', 'rule'))
+    if expected != active or not any(rule.get('priority') == 1150 and str(rule.get('table')) == '40103'
+                                    for rule in rules):
+        raise RuntimeError('Aggregation routes or policy rule are missing')
+    if not any(bootstrap_dns_ready() for _ in range(2)):
+        raise RuntimeError('Host WARP DNS did not answer')
+    for lane, interface, *_ in specs:
+        if not (Path('/sys/class/net') / interface).exists():
+            raise RuntimeError(f'Path {lane} device {interface} disappeared')
+        run('systemctl', 'is-active', '--quiet', f'warp-dual-{lane}.service')
+        try:
+            verify_path(lane, interface, timeout=8, retry=True)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f'Path {lane} via {interface} failed its health check: {error}') from error
+
+
+def recover_if_needed():
+    if not RECOVERY.exists():
+        return
+    options = argparse.Namespace(**json.loads(RECOVERY.read_text()))
+    try:
+        check_health()
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f'Aggregation health check failed. Rebuilding: {error}', flush=True)
+        on(options, recovering=True)
+
+
+def on(options, recovering=False):
     found = devices()
     internal = [d for d in found if d['kind'] == 'wifi' and not d['usb'] and d['name'] != VIRTUAL]
     usb_wifi = [d for d in found if d['kind'] == 'wifi' and d['usb']]
-    phones = [d for d in found if d['kind'] == 'ethernet' and d['usb']]
+    phones = [d for d in found if d['kind'] == 'ethernet' and d['usb']
+              and d['state'] not in UNAVAILABLE]
     if not internal:
         raise RuntimeError('No internal Wi-Fi adapter detected')
     primary = options.primary or next((d['name'] for d in internal if d['state'] == 'connected'), internal[0]['name'])
@@ -179,11 +253,17 @@ def on(options):
         mode = input('Mode [auto]: ').strip() or 'auto'
     if mode not in ('2', '3', 'phone', 'auto'):
         raise RuntimeError('Choose mode 2, 3, phone or auto')
-    if mode == '3' and not usb_wifi:
+    if mode == '3' and not usb_wifi and not recovering:
         raise RuntimeError('USB Wi-Fi adapter not found. Use --mode 2, or plug in the dongle.')
-    if mode == 'phone' and not phones:
+    if mode == 'phone' and not phones and not recovering:
         raise RuntimeError('No USB tethering interface found. Connect the phone and enable USB tethering. The existing setup was not changed.')
+    phone = next((d['name'] for d in phones if not options.phone_interface
+                  or d['name'] == options.phone_interface), None)
+    if not phone and phones and options.phone_interface and mode in ('phone', 'auto') and not recovering:
+        raise RuntimeError('Requested phone interface is not a detected USB Ethernet device')
     # Check hardware before replacing a working configuration.
+    if not recovering:
+        stop_health_timer()
     if MANIFEST.exists():
         off()
     elif STATE.exists():
@@ -198,14 +278,23 @@ def on(options):
         if (Path('/sys/class/net') / VIRTUAL).exists():
             snapshot_interface(state, VIRTUAL)
             nm('device', 'disconnect', VIRTUAL, check=False)
-        profile = choose_profile(primary, options.wifi)
+        profile = choose_profile(primary, options.wifi, recovering=recovering)
         if not profile:
             raise RuntimeError('Could not select a Wi-Fi connection')
+        usb_profile = options.usb_wifi
+        if usb_wifi and mode in ('3', 'phone', 'auto'):
+            if usb_profile:
+                usb_profile = next((u for u, n in wifi_profiles() if usb_profile in (u, n)), None)
+                if not usb_profile:
+                    raise RuntimeError('USB Wi-Fi profile not found; pass a saved profile name with --usb-wifi')
+        if not recovering:
+            start_health_timer(options, mode, profile, usb_profile)
         bound = nm('-g', 'connection.interface-name', 'connection', 'show', profile)
         if bound and bound != '--' and bound != primary:
-            connect_wifi_clone(state, profile, primary, 'primary', 100)
+            connect_wifi_clone(state, profile, primary, 'primary', 100, interactive=not recovering)
         else:
-            nm('--wait', '40', 'connection', 'up', profile, 'ifname', primary, interactive=True, timeout=60)
+            nm('--wait', '40', 'connection', 'up', profile, 'ifname', primary,
+               interactive=not recovering, timeout=60)
         if not (Path('/sys/class/net') / VIRTUAL).exists():
             state['created_virtual'] = True
             state['interfaces'][VIRTUAL] = {'connection': None}
@@ -221,19 +310,16 @@ def on(options):
                              if line.strip().startswith('Connected to ')), None)
         if not shared_bssid:
             raise RuntimeError('Primary Wi-Fi lost association before virtual station setup')
-        connect_wifi_clone(state, profile, VIRTUAL, 'virtual', 500, shared_bssid=shared_bssid)
+        connect_wifi_clone(state, profile, VIRTUAL, 'virtual', 500,
+                           shared_bssid=shared_bssid, interactive=not recovering)
         specs = [('a', primary, '10.203.41', 40101, 1101), ('b', VIRTUAL, '10.203.42', 40102, 1102)]
         if usb_wifi and mode in ('3', 'phone', 'auto'):
             interface = usb_wifi[0]['name']
-            usb_profile = next((u for u, n in wifi_profiles() if options.usb_wifi in (u, n)), None) if options.usb_wifi else profile
-            if not usb_profile:
-                raise RuntimeError('USB Wi-Fi profile not found; pass a saved profile name with --usb-wifi')
-            connect_wifi_clone(state, usb_profile, interface, 'usb-wifi', 600)
+            connect_wifi_clone(state, usb_profile or profile, interface, 'usb-wifi', 600,
+                               interactive=not recovering)
             specs.append(('c', interface, '10.203.43', 40104, 1103))
-        if phones and mode in ('phone', 'auto'):
-            interface = options.phone_interface or phones[0]['name']
-            if interface not in [d['name'] for d in phones]:
-                raise RuntimeError('Requested phone interface is not a detected USB Ethernet device')
+        if phone and mode in ('phone', 'auto'):
+            interface = phone
             snapshot_interface(state, interface)
             name = PREFIX + 'phone-' + state['id']
             state['created_profiles'].append(name); persist(state)
@@ -257,10 +343,7 @@ def on(options):
             traffic()
         # Verify forwarded device traffic, rather than only the daemon's status.
         for lane, interface, *_ in specs:
-            trace = run('curl', '-4', '--interface', f'wdxh-{lane}', '--max-time', '15', '-fsS',
-                        'https://www.cloudflare.com/cdn-cgi/trace')
-            if 'warp=on' not in trace:
-                raise RuntimeError(f'Path {lane} via {interface} did not pass WARP verification')
+            verify_path(lane, interface)
             print(f'VERIFIED {lane}: {interface}, warp=on', flush=True)
         state['ready_at'] = time.time(); persist(state)
         print(f'Aggregation ON: {len(specs)} paths, HTTPS traffic + DNS. No automatic rollback. Motrix jobs were not resumed or changed.', flush=True)
@@ -275,7 +358,7 @@ if __name__ == '__main__':
     if BASE.stat().st_uid != 0:
         sys.exit('Run install.sh first; the privileged backend must be installed in a root-owned directory.')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['on', 'off', 'status'])
+    parser.add_argument('action', choices=['on', 'off', 'status', 'health'])
     parser.add_argument('--mode', choices=['2', '3', 'phone', 'auto'])
     parser.add_argument('--wifi', help='Saved connection name/UUID, or a new SSID')
     parser.add_argument('--usb-wifi', help='Different saved connection for the USB Wi-Fi adapter')
@@ -287,12 +370,17 @@ if __name__ == '__main__':
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if options.action == 'health':
+                sys.exit(0)
             sys.exit('Another aggregation On/Off operation is already running.')
         try:
             if options.action == 'on':
                 on(options)
             elif options.action == 'off':
+                stop_health_timer()
                 off()
+            elif options.action == 'health':
+                recover_if_needed()
             else:
                 status()
         except KeyboardInterrupt:

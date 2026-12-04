@@ -11,6 +11,7 @@ conf.json
 state.json
 manager-state.json
 manager-last-state.json
+recovery.json
 snapshot-*/
 benchmark-*.json
 *-verification*.json
