@@ -47,6 +47,15 @@ def bootstrap_dns_ready():
             and int.from_bytes(response[6:8], "big") > 0)
 
 
+def wait_for_bootstrap_dns():
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if bootstrap_dns_ready():
+            return
+        time.sleep(1)
+    raise RuntimeError(f"The WARP bootstrap resolver at {BOOTSTRAP_DNS}:53 did not answer")
+
+
 def save(state):
     STATE.write_text(json.dumps(state, indent=2))
 
@@ -242,6 +251,13 @@ def start(protocol, specs):
                  f"TCP4-LISTEN:53,bind={prefix}.1,reuseaddr,fork", f"TCP4:{BOOTSTRAP_DNS}:53"],
                  ["Restart=on-failure"])
             print(f"{lane}: underlay pinned to {wifi} ({address})", flush=True)
+
+        # Adding host-side interfaces can restart the desktop WARP DNS proxy.
+        # Finish changing the topology before querying DNS from any namespace.
+        wait_for_bootstrap_dns()
+        for lane, _, prefix, *_ in selected:
+            ns = f"wdx-{lane}"
+            dnsdir = Path("/etc/netns") / ns
             print(run("ip", "netns", "exec", ns, "curl", "-4", "--max-time", "15", "-fsS",
                       "--retry", "5", "--retry-delay", "1", "--retry-max-time", "20",
                       "--retry-all-errors", "https://www.cloudflare.com/cdn-cgi/trace",

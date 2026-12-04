@@ -10,7 +10,7 @@ import secrets
 import subprocess
 import sys
 import time
-from engine import BASE, BOOTSTRAP_DNS, STATE, bootstrap_dns_ready, run, start, status, stop
+from engine import BASE, STATE, run, start, status, stop
 from traffic import traffic
 
 MANIFEST = BASE / 'manager-state.json'
@@ -251,13 +251,6 @@ def on(options):
         state['specs'] = specs; persist(state)
         run('warp-cli', '--accept-tos', 'mode', 'doh')
         run('warp-cli', '--accept-tos', 'connect')
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if bootstrap_dns_ready():
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError(f'The WARP bootstrap resolver at {BOOTSTRAP_DNS}:53 did not answer')
         print(f'Building {len(specs)} isolated WARP paths; details: {BASE / "last-on.log"}', flush=True)
         with (BASE / 'last-on.log').open('w') as log, contextlib.redirect_stdout(log):
             start('h2-only', specs=specs)
